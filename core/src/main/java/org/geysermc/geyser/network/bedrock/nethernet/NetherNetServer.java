@@ -28,11 +28,14 @@ package org.geysermc.geyser.network.bedrock.nethernet;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
 import io.netty.channel.EventLoopGroup;
+import io.netty.util.AttributeKey;
 import io.netty.util.NetUtil;
 import io.netty.util.concurrent.DefaultThreadFactory;
 import org.checkerframework.checker.nullness.qual.Nullable;
 import org.cloudburstmc.netty.channel.nethernet.NetherNetChannelFactory;
 import org.cloudburstmc.netty.channel.nethernet.config.NetherChannelOption;
+import org.cloudburstmc.netty.channel.nethernet.NetherNetConstants;
+import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetDiscoverySignaling;
 import org.cloudburstmc.netty.channel.nethernet.signaling.NetherNetHTTPServerSignaling;
 import org.cloudburstmc.netty.channel.nethernet.signaling.PongData;
 import org.cloudburstmc.netty.signaling.ProviderClient;
@@ -98,6 +101,13 @@ import java.util.stream.Stream;
  */
 public final class NetherNetServer implements EventRegistrar {
     private static final long GUID = new Random().nextLong();
+
+    /**
+     * Marks the child channels of the LAN discovery listener. A console joining a LAN game sends no
+     * identity assertion, as a BDS LAN host does not ask for one, so the transport identity binding
+     * cannot be checked for these and only these channels.
+     */
+    public static final AttributeKey<Boolean> LAN_DISCOVERY = AttributeKey.valueOf("geyser:nethernet-lan-discovery");
     /**
      * Asked for this machine's public address unless {@code -DgeyserStunServers} says otherwise. Two operators, as
      * either may be blocked where a server runs.
@@ -163,6 +173,10 @@ public final class NetherNetServer implements EventRegistrar {
     private EventLoopGroup inbuiltEventLoopGroup;
     private volatile Channel inbuiltChannel;
     private NetherNetChannelInitialiser inbuiltInitialiser;
+    private volatile NetherNetDiscoverySignaling discoverySignaling;
+    private EventLoopGroup discoveryEventLoopGroup;
+    private volatile Channel discoveryChannel;
+    private NetherNetChannelInitialiser discoveryInitialiser;
 
     public NetherNetServer(GeyserImpl geyser) {
         this.geyser = geyser;
@@ -241,6 +255,66 @@ public final class NetherNetServer implements EventRegistrar {
         warnIfBuiltinSettingsUnused(inbuilt);
         if (inbuilt) startInbuilt(advertised);
         if (provider) startProvider(advertised);
+        // Consoles cannot type a server address, so "Friends > LAN Games" is their only route to a local
+        // server. Opt in with -DgeyserLanDiscovery=true; see GeyserMC/Geyser#6853.
+        if (Boolean.getBoolean("geyserLanDiscovery")) startDiscovery();
+    }
+
+    /**
+     * Listens for the NetherNet LAN discovery broadcasts a Bedrock client sends to UDP
+     * {@link NetherNetConstants#DISCOVERY_PORT}, so this server appears under "Friends &gt; LAN Games".
+     * <p>
+     * Built-in signaling does not cover this: it answers clients that already know an address, which a console
+     * has no way to enter. Joins arriving this way carry no {@code a=identity} binding, so the host decides
+     * whether to admit them, exactly as {@link NetherNetDiscoverySignaling#setTokenTrust} describes.
+     */
+    private void startDiscovery() {
+        BedrockListener listener = geyser.config().bedrock();
+        try {
+            // The same identity built-in signaling uses, so a player confirms this server once
+            OperatorIdentity identity = OperatorIdentity.fromPemOrCreate(dataFolder.resolve("identity.pem").toFile(),
+                    GeyserImpl.NAME + "-" + geyser.config().gameplay().serverName());
+
+            NetherNetDiscoverySignaling discovery = new NetherNetDiscoverySignaling(GUID,
+                    new InetSocketAddress(listener.address(), NetherNetConstants.DISCOVERY_PORT));
+            discovery.setServerIdentity(identity);
+            discovery.setTokenTrust(geyser.config().advanced().bedrock().validateBedrockLogin()
+                    ? TokenTrust.MINECRAFT_AUTH : TokenTrust.ANY);
+            discovery.setMotdProvider((host, remoteAddress, client) -> {
+                BedrockPong pong = pingResponder.onQuery(GUID, remoteAddress, host);
+
+                return new PongData.Builder()
+                        .setServerName(pong.motd())
+                        .setLevelName(pong.subMotd())
+                        .setProtocol(pong.protocolVersion())
+                        .setVersion(pong.version())
+                        .setPlayerCount(pong.playerCount())
+                        .setMaxPlayerCount(pong.maximumPlayerCount())
+                        .setSelfSignedAuth(!geyser.config().advanced().bedrock().validateBedrockLogin())
+                        .build();
+            });
+            this.discoverySignaling = discovery;
+
+            this.discoveryEventLoopGroup = TransportHelper.TRANSPORT_TYPE.eventLoopGroupFactory()
+                    .apply(0, new DefaultThreadFactory("NetherNet LAN Discovery", true));
+            this.discoveryInitialiser = new NetherNetChannelInitialiser(geyser);
+
+            this.discoveryChannel = new ServerBootstrap()
+                    .group(discoveryEventLoopGroup)
+                    .channelFactory(NetherNetChannelFactory.server(discovery))
+                    .childAttr(LAN_DISCOVERY, Boolean.TRUE)
+                    .childHandler(discoveryInitialiser)
+                    .bind(new InetSocketAddress(listener.address(), NetherNetConstants.DISCOVERY_PORT))
+                    .sync().channel();
+
+            logger().info("NetherNet LAN discovery started on UDP port " + NetherNetConstants.DISCOVERY_PORT
+                    + ". This server should appear under \"Friends\" on Bedrock clients on this network.");
+        } catch (Throwable e) {
+            // Throwable: the WebRTC natives are not available on every platform
+            closeDiscoveryResources();
+            logger().error("NetherNet LAN discovery could not start on UDP port " + NetherNetConstants.DISCOVERY_PORT
+                    + ". Other transports are unaffected.", e);
+        }
     }
 
     /** Settings only built-in signaling uses, the proxy address one also needing a proxy in one of its lists. */
@@ -838,6 +912,15 @@ public final class NetherNetServer implements EventRegistrar {
         if (signaling != null) signaling.close();
         if (inbuiltEventLoopGroup != null) inbuiltEventLoopGroup.shutdownGracefully();
         if (inbuiltInitialiser != null) inbuiltInitialiser.getEventLoopGroup().shutdownGracefully();
+        closeDiscoveryResources();
+    }
+
+    /** Frees the discovery port, which a restart cannot rebind while it is held. */
+    private void closeDiscoveryResources() {
+        if (discoveryChannel != null) discoveryChannel.close();
+        if (discoverySignaling != null) discoverySignaling.close();
+        if (discoveryEventLoopGroup != null) discoveryEventLoopGroup.shutdownGracefully();
+        if (discoveryInitialiser != null) discoveryInitialiser.getEventLoopGroup().shutdownGracefully();
     }
 
     private void closeNetworkResources() {
