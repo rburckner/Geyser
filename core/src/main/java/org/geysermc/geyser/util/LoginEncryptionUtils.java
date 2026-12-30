@@ -46,6 +46,7 @@ import org.geysermc.geyser.network.bedrock.nethernet.NetherNetPeer;
 import org.geysermc.geyser.session.GeyserSession;
 import org.geysermc.geyser.session.auth.AuthData;
 import org.geysermc.geyser.session.auth.BedrockClientData;
+import org.geysermc.geyser.network.bedrock.nethernet.NetherNetServer;
 import org.geysermc.geyser.text.ChatColor;
 import org.geysermc.geyser.text.GeyserLocale;
 
@@ -108,8 +109,13 @@ public class LoginEncryptionUtils {
             // Every other transport binds the chain through the encryption handshake below instead.
             if (!geyser.config().advanced().bedrock().useWaterdogpeForwarding()
                     && session.getUpstream().getSession().getPeer() instanceof NetherNetPeer) {
-                if (refusedByBinding(geyser, session, TransportIdentityBinding.mismatch(
-                        session.getUpstream().getSession().getPeer().getChannel(), identityPublicKey))) {
+                io.netty.channel.Channel peerChannel = session.getUpstream().getSession().getPeer().getChannel();
+                // A console that found this server through LAN discovery sends no identity assertion,
+                // because a BDS LAN host does not ask for one, so there is nothing to bind the chain to.
+                // The Mojang-signed chain check above still applies, and only this listener is exempt.
+                boolean lanDiscovery = Boolean.TRUE.equals(peerChannel.attr(NetherNetServer.LAN_DISCOVERY).get());
+                if (!lanDiscovery && refusedByBinding(geyser, session,
+                        TransportIdentityBinding.mismatch(peerChannel, identityPublicKey))) {
                     return false;
                 }
             }
